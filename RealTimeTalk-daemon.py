@@ -30,7 +30,7 @@ Requires:
     MP3 output decoded via mpg123
 """
 
-__version__ = "3.33.1"
+__version__ = "3.33.3"
 
 # Dashboard header logo: voice-bar icon + RealTimeTalk with R/T/T enlarged and
 # the version in small type. Built from __version__ so it never goes stale.
@@ -9667,7 +9667,7 @@ a.cnl:hover{{background:var(--mu);color:#000;}}
 @media(min-width:900px){{body{{font-size:17px;}}#top{{padding:14px 24px 10px;}}a.btn{{font-size:13px;padding:6px 12px;}}#dp{{font-size:13px;}}#log{{padding:14px 24px;}}}}
 </style></head><body>
 <div id="top">
-<div class="hrow">{_RTT_LOGO}<span class="spill" id="pill" style="{state_pill_style}">{state}</span><a href="/calibration" class="btn" data-hint="Open speaker &amp; mic level calibration">&#9999; Calibrate</a><a href="#" class="btn" id="orderbtn" style="margin-left:6px;" data-hint="Flip the log between newest-on-top and newest-at-bottom (like a document)">&#11015; Newest first</a></div>
+<div class="hrow">{_RTT_LOGO}<span class="spill" id="pill" style="{state_pill_style}">{state}</span><a href="/calibration" class="btn" data-hint="Open speaker &amp; mic level calibration">&#9999; Calibrate</a><a href="#" class="btn" id="orderbtn" style="margin-left:6px;" data-hint="Flip the log between newest-on-top and newest-at-bottom (like a document)">&#11015; Newest first</a><a href="/widget" target="_blank" class="btn" style="margin-left:6px;" data-hint="Open the compact status/control page in a new tab — no floating window on this fork, just the page">&#9635; Widget</a></div>
 <div class="nav" id="navbar">{nav_html}</div>
 {device_panel}{device_banner}</div>
 <div id="nowreading" hidden></div>

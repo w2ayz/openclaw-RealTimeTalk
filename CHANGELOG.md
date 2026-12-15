@@ -1,3 +1,14 @@
+## v3.33.3 — 2026-12-15 (Pi-only — no native floating window on this fork)
+
+### Added
+
+- **Dashboard header link to `/widget`.** v3.33.1 ported the `/widget` page
+  itself but not the Mac fork's dashboard button — that button toggles a
+  native always-on-top Swift window via `widget/rtt-widget-ctl.sh` and a
+  LaunchAgent, neither of which exist here. Added a plain link instead
+  (opens `/widget` in a new tab, no on/off state to track) next to Calibrate
+  and Newest first in the header row.
+
 ## v3.33.1 — 2026-12-14
 
 Version-locked with the Mac fork (same changes, adapted to this fork's idioms).
