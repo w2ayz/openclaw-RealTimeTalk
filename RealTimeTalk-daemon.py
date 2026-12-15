@@ -30,7 +30,7 @@ Requires:
     MP3 output decoded via mpg123
 """
 
-__version__ = "3.32.0"
+__version__ = "3.33.1"
 
 # Dashboard header logo: voice-bar icon + RealTimeTalk with R/T/T enlarged and
 # the version in small type. Built from __version__ so it never goes stale.
@@ -5029,6 +5029,47 @@ class GatewayClient:
         # Maps runId → queue of assistant-stream payloads ({"text", "delta", ...})
         # consumed by ask_stream() while a reply is still being generated.
         self._stream_queues: dict[str, asyncio.Queue] = {}
+        # runIds of in-flight VOICE-session runs (OPENCLAW_SESSION only — not the
+        # meeting punct/identify/optimize helper sessions). The HTTP /interrupt
+        # route aborts exactly these on the gateway via chat.abort.
+        self._voice_runs: set[str] = set()
+
+    def abort_voice_runs(self) -> int:
+        """Ask the gateway to abort every in-flight voice run (chat.abort).
+
+        Snapshots the run set synchronously — callers must invoke this BEFORE
+        cancelling the local ask task, whose cleanup discards the runId. The
+        sends happen in a background task. Returns how many runs were targeted.
+        Aborts per runId rather than per session, so work another channel has
+        running on the same session key is left alone.
+        """
+        runs = list(self._voice_runs)
+        if runs and self._ws is not None:
+            asyncio.ensure_future(self._abort_runs(runs))
+        return len(runs)
+
+    async def _abort_runs(self, runs: list) -> None:
+        loop = asyncio.get_running_loop()
+        stopped = 0
+        for run_id in runs:
+            req_id = f"abort:{uuid.uuid4()}"
+            fut: asyncio.Future = loop.create_future()
+            self._send_acks[req_id] = fut
+            try:
+                await self._ws.send(json.dumps({
+                    "type": "req", "id": req_id, "method": "chat.abort",
+                    "params": {"sessionKey": OPENCLAW_SESSION, "runId": run_id},
+                }))
+                ack = await asyncio.wait_for(fut, timeout=10)
+                if ack.get("ok"):
+                    stopped += 1
+                else:
+                    log.warning("chat.abort %s refused: %s", run_id, ack.get("error"))
+            except Exception as e:
+                self._send_acks.pop(req_id, None)
+                log.warning("chat.abort %s failed: %s", run_id, e)
+        _log_entry("system", f"{AGENT_NAME}'s task stopped." if stopped
+                   else "Could not stop the OpenClaw task — see log.")
 
     async def connect(self):
         self._ready.clear()
@@ -5206,7 +5247,12 @@ class GatewayClient:
             "params": {"runId": run_id, "timeoutMs": int(_tmo * 1000)},
         }))
 
-        text = await asyncio.wait_for(reply_fut, timeout=_tmo + 5)
+        if session_key == OPENCLAW_SESSION:
+            self._voice_runs.add(run_id)
+        try:
+            text = await asyncio.wait_for(reply_fut, timeout=_tmo + 5)
+        finally:
+            self._voice_runs.discard(run_id)
         return await self._resolve_reply_text(text, session_key)
 
     async def _resolve_reply_text(self, text: str, session_key: str) -> str:
@@ -5286,6 +5332,8 @@ class GatewayClient:
 
         sq: asyncio.Queue = asyncio.Queue()
         self._stream_queues[run_id] = sq
+        if session_key == OPENCLAW_SESSION:
+            self._voice_runs.add(run_id)
         raw = ""
         try:
             while True:
@@ -5313,6 +5361,7 @@ class GatewayClient:
             raise
         finally:
             self._stream_queues.pop(run_id, None)
+            self._voice_runs.discard(run_id)
         yield ("final", await self._resolve_reply_text(raw, session_key))
 
     async def _reply_from_history(self, session_key: str) -> str:
@@ -6353,6 +6402,49 @@ class BaseVoiceSession:
     async def _connect_and_run(self):
         raise NotImplementedError
 
+def _state_name(sess) -> str:
+    """Pill state shared by the dashboard and the floating widget."""
+    active = sess._active if sess else False
+    monitoring = sess._monitoring if sess else False
+    return ("SLEEPING"   if _idle_disconnected[0]
+            else "MONITORING" if monitoring
+            else "SPEAKING"   if _is_speaking[0]
+            else "THINKING"   if _current_think_task[0] is not None
+            else "PAUSED"     if _paused_speech[0] is not None
+            else "CONFIRMING" if (_name_wake_deadline[0] and not active)
+            else "ACTIVE"     if active else "SILENT")
+
+
+def _widget_state(sess) -> dict:
+    """Compact state for the floating widget (/widget-state)."""
+    last = sysmsg = None
+    for e in reversed(CONVERSATION_LOG):
+        # Empty entries are bookkeeping (an empty agent entry clears the
+        # "thinking…" counter) — never show them as the latest line.
+        if not (e["text"] or "").strip():
+            continue
+        role = "zeebot" if e["role"] == "five" else e["role"]   # widget's name for the agent
+        if last is None and role in ("you", "zeebot", "monitor"):
+            sp = e.get("speaker")
+            last = {"role": role, "text": e["text"], "ts": e.get("ts", ""),
+                    "epoch": e.get("epoch", 0.0),
+                    "who": (_speaker_display(sp) if sp else "")}
+        elif sysmsg is None and role == "system":
+            sysmsg = {"text": e["text"], "ts": e.get("ts", ""),
+                      "epoch": e.get("epoch", 0.0)}
+        if last and sysmsg:
+            break
+    return {
+        "state":      _state_name(sess),
+        "agent":      AGENT_NAME,
+        "last":       last,
+        "system":     sysmsg,
+        "monitoring": bool(sess and sess._monitoring),
+        "owner_only": bool(_owner_only[0]),
+        "version":    __version__,
+    }
+
+
 def _dashboard_dynamic(sess) -> dict:
     """Compute the dashboard's dynamic fragments (state pill, banners, nav,
     conversation log rows). Shared by the full-page dashboard render and the
@@ -6461,13 +6553,7 @@ def _dashboard_dynamic(sess) -> dict:
     confirming        = bool(sess and sess._pending_wake_confirm)
     wake_deadline      = _name_wake_deadline[0] if name_wake_pending else 0.0
 
-    state = ("SLEEPING"   if _idle_disconnected[0]
-             else "MONITORING" if monitoring
-             else "SPEAKING"   if speaking
-             else "THINKING"   if thinking
-             else "PAUSED"     if paused
-             else "CONFIRMING" if name_wake_pending
-             else "ACTIVE"     if active else "SILENT")
+    state = _state_name(sess)
     _sc = {"ACTIVE":("#0d2818","#34d399"),"SILENT":("#141d2b","#64748b"),
            "THINKING":("#1c1304","#f59e0b"),"SPEAKING":("#031a10","#2dd4bf"),
            "PAUSED":("#150d2e","#a5b4fc"),"MONITORING":("#071a2e","#60a5fa"),
@@ -7137,6 +7223,165 @@ class MuseTranscribeSession(BaseVoiceSession):
 
 # ── HTTP toggle server ────────────────────────────────────────────────────────
 
+# Floating-widget page (/widget). A plain string (not an f-string) so the CSS/JS
+# braces need no escaping; all dynamic data arrives via /widget-state, /levels
+# and /speech. Relative URLs only, so it works against the Pi fork unchanged.
+_WIDGET_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RTT</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;background:#0f141c;color:#e2e8f0;
+  font:13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+  -webkit-user-select:none;user-select:none}
+#w{height:100%;display:flex;flex-direction:column;gap:6px;padding:8px 10px}
+.row{display:flex;align-items:center;gap:8px;min-height:22px}
+#pill{font-size:11px;font-weight:700;letter-spacing:.04em;padding:2px 9px;
+  border-radius:999px;border:1px solid;white-space:nowrap}
+#meter{flex:1;height:4px;border-radius:2px;background:#1e293b;overflow:hidden}
+#meter i{display:block;height:100%;width:0;background:#34d399;transition:width .08s}
+#ver{font-size:10px;color:#475569}
+.ic{background:none;border:0;color:#64748b;font-size:14px;cursor:pointer;padding:0 2px}
+.ic:hover{color:#e2e8f0}
+#line{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#full{flex-direction:column;gap:6px;flex:1;min-height:0}
+body:not(.collapsed) #full{display:flex}
+#txt{flex:1;min-height:0;overflow-y:auto;display:flex;flex-direction:column;gap:5px;
+  -webkit-user-select:text;user-select:text}
+#full .ln{white-space:normal;word-break:break-word;flex:1}
+#grip{position:fixed;right:2px;bottom:2px;width:16px;height:16px;cursor:nwse-resize;opacity:.55;
+  background:linear-gradient(135deg,transparent 50%,#64748b 50%,#64748b 58%,transparent 58%,
+  transparent 72%,#64748b 72%,#64748b 80%,transparent 80%)}
+#grip:hover{opacity:1}body.collapsed #grip{display:none}
+.ln .t{color:#475569;font-size:10px;margin-right:4px}
+#sysl{color:#94a3b8;font-style:italic;font-size:12px}
+#line b{color:#94a3b8;font-weight:600}
+#line.you b{color:#60a5fa}#line.zeebot b{color:#2dd4bf}
+#read{font-size:12px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#read mark{background:#2dd4bf33;color:#2dd4bf;border-radius:2px}
+#btns{display:flex;gap:6px;flex-wrap:wrap}
+button.b{background:#1a2332;color:#cbd5e1;border:1px solid #2a3547;border-radius:7px;
+  padding:3px 9px;font:inherit;font-size:12px;cursor:pointer}
+button.b:hover{background:#243044}
+button.b.on{background:#071a2e;border-color:#60a5fa;color:#60a5fa}
+button.b.warn{border-color:#f59e0b;color:#f59e0b}
+#stop2{flex:none;padding:1px 8px}#stop2[hidden]{display:none}
+#off{display:none;color:#f87171;font-size:12px}
+body.offline #off{display:block}body.offline #btns,body.offline #read{display:none}
+body.collapsed #full{display:none}body:not(.collapsed) #bar{display:none}
+</style></head><body>
+<div id="w">
+  <div id="bar" class="row">
+    <span class="pill" id="pill2"></span>
+    <span id="line2" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+    <button class="b warn" id="stop2" title="Stop" hidden>&#10005; Stop</button>
+    <button class="ic" id="exp" title="Expand">&#9662;</button>
+  </div>
+  <div id="full">
+    <div class="row">
+      <span id="pill">&hellip;</span>
+      <div id="meter"><i></i></div>
+      <span id="ver"></span>
+      <button class="ic" id="col" title="Collapse">&#9652;</button>
+    </div>
+    <div id="off">Daemon offline &mdash; reconnecting&hellip;</div>
+    <div id="btns"></div>
+    <div id="txt">
+      <div class="row"><div id="line" class="ln"></div></div>
+      <div id="read" hidden></div>
+      <div class="row"><div id="sysl" class="ln"></div></div>
+    </div>
+  </div>
+  <div id="grip" title="Resize"></div>
+</div>
+<script>
+var COL={ACTIVE:["#0d2818","#34d399"],SILENT:["#141d2b","#64748b"],THINKING:["#1c1304","#f59e0b"],
+ SPEAKING:["#031a10","#2dd4bf"],PAUSED:["#150d2e","#a5b4fc"],MONITORING:["#071a2e","#60a5fa"],
+ SLEEPING:["#1a1205","#78716c"],CONFIRMING:["#2e1065","#c4b5fd"],OFFLINE:["#2a0d0d","#f87171"]};
+var $=function(i){return document.getElementById(i)};
+var cur=null, btnKey="";
+function paint(el,s){var c=COL[s]||COL.SILENT;el.textContent=s;
+  el.style.cssText="background:"+c[0]+";color:"+c[1]+";border-color:"+c[1]+";"}
+function hit(path){fetch(path,{redirect:"manual"}).catch(function(){}).then(poll)}
+function mk(label,path,cls){var b=document.createElement("button");b.className="b "+(cls||"");
+  b.textContent=label;b.onclick=function(){hit(path)};return b}
+function buttons(d){
+  var s=d.state, key=s+"|"+d.monitoring+"|"+d.owner_only;
+  if(key===btnKey) return; btnKey=key;
+  var el=$("btns"); el.textContent="";
+  if(s==="SPEAKING"||s==="THINKING") el.appendChild(mk("✕ Stop","/interrupt","warn"));
+  if(s==="PAUSED"){el.appendChild(mk("▶ Continue","/continue"));
+    el.appendChild(mk("↻ Replay","/replay"));el.appendChild(mk("✕ Cancel","/cancel"))}
+  var asleep=(s==="SLEEPING"||s==="SILENT"||s==="CONFIRMING");
+  el.appendChild(asleep?mk("⚡ Wake","/wake"):mk("☾ Sleep","/sleep"));
+  el.appendChild(mk("◎ Monitor","/monitor",d.monitoring?"on":""));
+  el.appendChild(mk("👤 Owner only","/ownermode",d.owner_only?"on":""));
+}
+function lineText(d){
+  if(!d.last) return null;
+  var who=d.last.role==="you"?"You":d.last.role==="zeebot"?d.agent:(d.last.who||"Mon");
+  return [d.last.role,who,d.last.text,d.last.ts,d.last.epoch];
+}
+function stamp(el,ts){if(!ts)return;var t=document.createElement("span");t.className="t";
+  t.textContent=ts;el.appendChild(t)}
+function render(d){
+  document.body.classList.remove("offline");
+  paint($("pill"),d.state);paint($("pill2"),d.state);$("ver").textContent="v"+d.version;
+  var l=lineText(d),ln=$("line"),sl=$("sysl"),sy=d.system;
+  ln.textContent="";ln.className="ln "+(l?l[0]:"");sl.textContent="";
+  if(l){stamp(ln,l[3]);var b=document.createElement("b");b.textContent=l[1]+": ";ln.appendChild(b);
+    ln.appendChild(document.createTextNode(l[2]))}
+  else ln.textContent="No conversation yet";
+  if(sy){stamp(sl,sy.ts);sl.appendChild(document.createTextNode(sy.text))}
+  // collapsed bar: whichever of the two is newest
+  var useSys=sy&&(!l||sy.epoch>l[4]);
+  $("line2").textContent=useSys?sy.text:(l?l[1]+": "+l[2]:"No conversation yet");
+  buttons(d);
+  $("stop2").hidden=!(d.state==="SPEAKING"||d.state==="THINKING");
+}
+function poll(){
+  fetch("/widget-state",{cache:"no-store"}).then(function(r){return r.json()}).then(render)
+   .catch(function(){document.body.classList.add("offline");paint($("pill"),"OFFLINE");
+     paint($("pill2"),"OFFLINE");btnKey=""});
+}
+setInterval(poll,700);poll();
+// mic level
+try{var ls=new EventSource("/levels");ls.onmessage=function(e){
+  var p=parseInt(e.data.split(",")[0])||0;
+  document.querySelector("#meter i").style.width=Math.min(100,p/150)+"%"}}catch(e){}
+// read-along
+function esc(s){return s.replace(/[&<>]/g,function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;"}[c]})}
+try{var ss=new EventSource("/speech");ss.onmessage=function(e){
+  var d;try{d=JSON.parse(e.data)}catch(x){return}
+  var r=$("read");if(!d||d.pause||!d.running){r.hidden=true;return}
+  var t=d.sentence||d.text||"",o=d.off||0,m=t.slice(o).match(/^\S+/);
+  r.innerHTML=m?esc(t.slice(0,o))+"<mark>"+esc(m[0])+"</mark>"+esc(t.slice(o+m[0].length)):esc(t);
+  r.hidden=false}}catch(e){}
+// collapse (persisted; native shell is told so it can resize the window)
+function setCol(c){document.body.classList.toggle("collapsed",c);
+  try{localStorage.setItem("rtt.w.col",c?"1":"0")}catch(e){}
+  try{window.webkit.messageHandlers.rtt.postMessage({collapsed:c})}catch(e){}}
+// drag: WKWebView eats mouse events, so ask the native shell to start a window drag
+document.addEventListener("mousedown",function(e){
+  if(e.target.closest("button")||e.target.id==="grip")return;
+  try{window.webkit.messageHandlers.rtt.postMessage({drag:true})}catch(x){}});
+// resize via the corner grip (absolute size from screen-coordinate deltas)
+(function(){var g=$("grip"),sx,sy,w0,h0,on=false;
+  g.addEventListener("mousedown",function(e){on=true;sx=e.screenX;sy=e.screenY;
+    w0=window.innerWidth;h0=window.innerHeight;e.preventDefault()});
+  window.addEventListener("mousemove",function(e){if(!on)return;
+    try{window.webkit.messageHandlers.rtt.postMessage({resize:{w:w0+e.screenX-sx,h:h0+e.screenY-sy}})}catch(x){}});
+  window.addEventListener("mouseup",function(){on=false});})();
+$("stop2").onclick=function(){hit("/interrupt")};
+$("col").onclick=function(){setCol(true)};$("exp").onclick=function(){setCol(false)};
+var sv="0";try{sv=localStorage.getItem("rtt.w.col")||"0"}catch(e){}
+setCol(sv==="1");
+</script></body></html>
+"""
+
+
 def start_http_server(port: int, on_stop, session_ref: list):
     """session_ref is a one-element list holding the current RealtimeSession (or None)."""
     def _html(handler, code: int, body: str):
@@ -7720,8 +7965,16 @@ function confirmClear(btn, target) {{
             elif self.path == "/interrupt":
                 # Cancel the current think task if pending
                 task = _current_think_task[0]
-                if task is not None and sess and sess.loop:
-                    sess.loop.call_soon_threadsafe(task.cancel)
+                gw = _gateway_ref[0]
+                if sess and sess.loop and (task is not None or (gw and gw._voice_runs)):
+                    def _stop_agent():
+                        # Abort on the gateway FIRST: cancelling the local task
+                        # runs ask_stream's cleanup, which forgets the runId.
+                        if gw:
+                            gw.abort_voice_runs()
+                        if task:
+                            task.cancel()
+                    sess.loop.call_soon_threadsafe(_stop_agent)
                 # Stop TTS if currently speaking
                 _http_interrupt[0] = True
                 _reset_armed[0] = False   # explicit Stop — never clear it as stale
@@ -9820,6 +10073,15 @@ setInterval(function(){{
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif self.path == "/widget":
+                _html(self, 200, _WIDGET_HTML)
+            elif self.path == "/widget-state":
+                _wb = json.dumps(_widget_state(session_ref[0])).encode()
+                self.send_response(200)
+                self.send_header("Content-Type",   "application/json")
+                self.send_header("Content-Length", str(len(_wb)))
+                self.end_headers()
+                self.wfile.write(_wb)
             elif self.path == "/status":
                 sess = session_ref[0]
                 active = sess._active if sess else False

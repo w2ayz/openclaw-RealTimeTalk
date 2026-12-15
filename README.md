@@ -168,6 +168,15 @@ The dashboard auto-refreshes every 3 s and shows:
 
 Voice ID (enrollment / test page) lives on the **Calibrate** page, as the **first** button in the Radio/Monitor/Playback/DTMF group.
 
+### Floating widget
+
+`/widget` is a compact status/control page (state, mic level, latest transcript
+line and system message, the word being read aloud, and Wake/Sleep, Monitor,
+Owner-only and Stop — plus Continue/Replay/Cancel when paused) that you can keep
+in a small window instead of the full dashboard. Stop also aborts the OpenClaw
+run. On a Mac, the Mac fork's always-on-top floating window can watch this Pi:
+`RTTWidget --url http://<pi-ip>:19000/widget`.
+
 ### Pushing text from OpenClaw (or any local process)
 
 `POST http://127.0.0.1:19000/speak` lets any process on the same

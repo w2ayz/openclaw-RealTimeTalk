@@ -1,3 +1,35 @@
+## v3.33.1 — 2026-12-14
+
+Version-locked with the Mac fork (same changes, adapted to this fork's idioms).
+The Mac fork shipped the floating widget in v3.33.0 and a small fix in v3.33.1;
+this release brings everything portable over in one step. The native window
+(`widget/` Swift app), its LaunchAgent and the dashboard Widget On/Off button
+are macOS-only and are not part of this fork.
+
+### Added
+
+- **`/widget` page + `/widget-state` JSON.** A compact status/control page —
+  state pill, mic-level bar, latest transcript line, latest system message, live
+  read-along sentence, and Wake/Sleep, Monitor, Owner-only, Stop/Continue/
+  Replay/Cancel buttons; collapsible to a one-line bar with its own Stop. Open
+  it in any browser, or point the Mac fork's always-on-top floating window at
+  this Pi: `RTTWidget --url http://<pi-ip>:19000/widget`. State naming is shared
+  with the dashboard through the new `_state_name()`. (The agent's log role here
+  is `"five"`; `_widget_state` maps it to the widget's agent role.)
+
+### Fixed
+
+- **Stop now also stops the OpenClaw run.** `/interrupt` (dashboard and widget
+  Stop) only cancelled the daemon's local waiting task and TTS; the gateway kept
+  executing, so a mis-heard command still ran. It now sends `chat.abort` for the
+  in-flight voice run(s) (`GatewayClient._voice_runs`, `abort_voice_runs()`),
+  per `runId` — meeting helper sessions and other channels' work on the same
+  session are left alone. The run set is snapshotted before the local task is
+  cancelled, since its cleanup forgets the id. Verified on the Mac fork against
+  the live gateway (ack `aborted: true`, run state `aborted`, no further output).
+- **Widget never shows an empty agent line.** Empty log entries (they clear the
+  "thinking…" counter) are skipped when picking the latest line.
+
 ## v3.32.0 — 2026-12-02
 
 Version-locked with the Mac fork (same changes, adapted to its idioms).
