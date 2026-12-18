@@ -1,3 +1,18 @@
+## v3.33.8 — 2026-12-17
+
+Ported from the Mac fork's v3.33.8 — adapted (PipeWire names are stable, so
+the Mac's index/reinit problem doesn't exist here). **Not yet verified on real
+Pi hardware** — compile-checked only.
+
+### Added
+
+- **Revert on unplug.** The audio hotplug watcher remembers the mic/speaker each
+  auto-switch replaced; when the auto-switched device is unplugged it goes back
+  to that one (A→B→C reverts to B, then A), else the previous first-remaining
+  fallback. History is persisted to `~/.config/rtt/av_prev.json` because a mic
+  switch restarts the service. A new `Av-hotplug: unplugged …` log line names
+  whatever disappeared.
+
 ## v3.33.7 — 2026-12-17
 
 ### Added
