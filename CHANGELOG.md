@@ -1,3 +1,29 @@
+## v3.33.7 — 2026-12-17
+
+### Added
+
+- **Auto-switch mic/speaker to the newest device, Windows-style.** A new
+  background thread (`_av_hotplug_watcher`, polling every 3s, independent of
+  anyone having `/dashboard` open) now redirects AGC's capture source or the
+  PipeWire default sink the moment a genuinely new physical device shows up
+  — no manual Calibrate-page click needed. Uses the same device filter the
+  Calibrate page's own device table already applies (drops `rtt_agc_*`
+  internals, `*.monitor` sources, and anything recognized as the radio
+  interface, which `_radio_hotplug_watcher` already owns exclusively).
+  A newly-seen device must survive two consecutive polls (~6s) before it's
+  switched to, so one flaky enumeration blip can't trigger a restart; if
+  more than one new device of the same kind appears in the same tick it's
+  left for manual pick instead of guessing. If the device currently in use
+  disconnects, the watcher falls back automatically to another connected
+  device rather than going silently dead. HDMI audio participates like any
+  other device (not special-cased out).
+- New `_auto_switch_mic()`/`_auto_switch_speaker()` helpers wrap the same
+  underlying calls the manual `/device-set` HTTP handler already uses
+  (`_update_agc_capture_source`, `pactl set-default-sink`,
+  `_apply_device_cal`), so hotplug-driven and human-driven switches behave
+  identically (same calibration restore, same daemon restart for mic
+  changes, same dashboard/system log entry).
+
 ## v3.33.6 — 2026-12-17
 
 Ported from the Mac fork's v3.8.0 (2026-07-29) — generalizes this fork's own

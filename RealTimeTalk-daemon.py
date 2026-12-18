@@ -30,7 +30,7 @@ Requires:
     MP3 output decoded via mpg123
 """
 
-__version__ = "3.33.6"
+__version__ = "3.33.7"
 
 # Dashboard header logo: voice-bar icon + RealTimeTalk with R/T/T enlarged and
 # the version in small type. Built from __version__ so it never goes stale.
@@ -10313,6 +10313,152 @@ def _radio_hotplug_watcher() -> None:
         _hpw_time.sleep(3)
 
 
+def _real_av_candidates() -> tuple[set, set]:
+    """Return (sources, sinks): real, user-switchable device names currently
+    present. Same filter the Calibrate page's own device table already uses
+    (drop rtt_agc_* internals and *.monitor sources) — plus radio-interface
+    devices, which _radio_hotplug_watcher already owns exclusively."""
+    try:
+        src_raw = subprocess.run(["pactl", "list", "short", "sources"],
+                                  capture_output=True, text=True, timeout=5).stdout
+        snk_raw = subprocess.run(["pactl", "list", "short", "sinks"],
+                                  capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return set(), set()
+    radio_names = _resolved_radio_names[0]
+    sources, sinks = set(), set()
+    for line in src_raw.splitlines():
+        parts = line.split("\t")
+        name = parts[1] if len(parts) > 1 else ""
+        if (name and "monitor" not in name.lower() and not name.startswith("rtt_agc")
+                and not is_radio_device_name(name, radio_names)):
+            sources.add(name)
+    for line in snk_raw.splitlines():
+        parts = line.split("\t")
+        name = parts[1] if len(parts) > 1 else ""
+        if (name and not name.startswith("rtt_agc")
+                and not is_radio_device_name(name, radio_names)):
+            sinks.add(name)
+    return sources, sinks
+
+
+def _auto_switch_mic(dev_name: str, reason: str) -> None:
+    """Redirect AGC to dev_name and restart — the hotplug-driven equivalent
+    of the manual /device-set?type=source flow."""
+    if dev_name == AGC_SOURCE_NAME:
+        return
+    ok = _update_agc_capture_source(dev_name)
+    g = globals()
+    g['MIC_GAIN']      = AGC_MIC_GAIN
+    g['MIC_GATE_PEAK'] = AGC_MIC_GATE
+    _mic_gate_ref[0]   = AGC_MIC_GATE
+    _update_service_input_source("")
+    friendly = _friendly_pw_name("source", dev_name)
+    log.info("Auto-switch mic (%s) -> %s (%s)", reason, dev_name, "ok" if ok else "FAILED")
+    _log_entry("system", f"Mic auto-switched to {friendly} ({reason}).")
+    if ok:
+        threading.Thread(target=lambda: (
+            time.sleep(0.5),
+            subprocess.run(["systemctl", "--user", "restart", "openclaw-realtimetalk"])
+        ), daemon=True, name="av-hotplug-restart").start()
+
+
+def _auto_switch_speaker(dev_name: str, reason: str) -> None:
+    """Make dev_name the default sink — the hotplug-driven equivalent of the
+    manual /device-set?type=sink flow. No daemon restart needed for sinks."""
+    try:
+        subprocess.run(["pactl", "set-default-sink", dev_name],
+                        check=True, capture_output=True)
+    except Exception as e:
+        log.warning("Auto-switch speaker (%s) -> %s failed: %s", reason, dev_name, e)
+        return
+    known = _apply_device_cal(dev_name)
+    friendly = _friendly_pw_name("sink", dev_name)
+    log.info("Auto-switch speaker (%s) -> %s (%s)", reason, dev_name,
+              "calibrated" if known else "new/unknown -> minimum")
+    _log_entry("system", f"Speaker auto-switched to {friendly} ({reason}).")
+
+
+def _av_hotplug_watcher() -> None:
+    """Background thread: auto-switch the active mic/speaker to whichever
+    real device most recently appeared (Windows-style "last plugged wins"),
+    and fall back automatically if the device currently in use disappears.
+    Independent of anyone having the /dashboard page open — same reasoning
+    as _radio_hotplug_watcher, which solved this for the radio interface
+    only; this is the generalization for every other mic/speaker.
+
+    A newly-seen device must survive two consecutive polls (~6s) before it's
+    switched to, so one flaky PipeWire enumeration blip can't trigger a
+    daemon restart on its own. Ambiguous ticks (more than one new device of
+    the same kind at once) are skipped — left for manual pick on the
+    Calibrate page — rather than guessing which one Victor actually meant.
+    """
+    known_src = known_snk = None
+    pending_src = pending_snk = None
+    while True:
+        try:
+            cur_src, cur_snk = _real_av_candidates()
+            if known_src is None:
+                # First run: adopt the current state as the baseline so
+                # already-connected devices never look "new".
+                known_src, known_snk = cur_src, cur_snk
+            else:
+                new_src, new_snk = cur_src - known_src, cur_snk - known_snk
+                gone_src, gone_snk = known_src - cur_src, known_snk - cur_snk
+
+                # known_src/known_snk are only advanced to cur_src/cur_snk
+                # once a candidate is either acted on or dismissed as
+                # ambiguous — never while a single candidate is still
+                # waiting on its second confirming poll, or it would vanish
+                # from "new" before the debounce ever matches it.
+                if len(new_src) == 1:
+                    cand = next(iter(new_src))
+                    if pending_src == cand:
+                        _auto_switch_mic(cand, "new device detected")
+                        pending_src = None
+                        known_src = cur_src
+                    else:
+                        pending_src = cand
+                else:
+                    if new_src:
+                        log.info("Av-hotplug: %d new mic(s) at once — ambiguous, not auto-switching",
+                                  len(new_src))
+                    pending_src = None
+                    known_src = cur_src
+
+                if len(new_snk) == 1:
+                    cand = next(iter(new_snk))
+                    if pending_snk == cand:
+                        _auto_switch_speaker(cand, "new device detected")
+                        pending_snk = None
+                        known_snk = cur_snk
+                    else:
+                        pending_snk = cand
+                else:
+                    if new_snk:
+                        log.info("Av-hotplug: %d new speaker(s) at once — ambiguous, not auto-switching",
+                                  len(new_snk))
+                    pending_snk = None
+                    known_snk = cur_snk
+
+                if gone_src and RAW_MIC_SOURCE in gone_src and cur_src:
+                    _auto_switch_mic(sorted(cur_src)[0], "active mic disconnected")
+                    known_src = cur_src
+                if gone_snk:
+                    try:
+                        cur_default_sink = subprocess.run(
+                            ["pactl", "get-default-sink"],
+                            capture_output=True, text=True, timeout=5).stdout.strip()
+                    except Exception:
+                        cur_default_sink = ""
+                    if cur_default_sink in gone_snk and cur_snk:
+                        _auto_switch_speaker(sorted(cur_snk)[0], "active speaker disconnected")
+                        known_snk = cur_snk
+        except Exception as exc:
+            log.warning("Av-hotplug watcher error: %s", exc)
+        time.sleep(3)
+
+
 def _dtmf_listener() -> None:
     """Monitor the active radio interface's audio for DTMF sequences.
 
@@ -11170,6 +11316,7 @@ async def main(http_port: int, input_device=None, alsa_output: str = ALSA_OUTPUT
     _thr.Thread(target=_dtmf_listener, daemon=True, name="dtmf-radio").start()
     _thr.Thread(target=_playback_worker, daemon=True, name="playback-worker").start()
     _thr.Thread(target=_radio_hotplug_watcher, daemon=True, name="radio-hotplug").start()
+    _thr.Thread(target=_av_hotplug_watcher, daemon=True, name="av-hotplug").start()
 
     # Always boot into Sleeping Mode, regardless of whatever was persisted
     # from the previous run — a restart (service bounce, mic device change,

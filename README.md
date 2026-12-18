@@ -611,6 +611,31 @@ The daemon watches connected audio devices via a PipeWire fingerprint polled eve
 - Radio profile active → AIOC sink
 - No radio → first `Generic_USB2.0` non-HDMI, non-AIOC sink
 
+### Auto-switch to the newest device (v3.33.7+)
+
+Like Windows' "always use the most recently connected device," plugging in
+a new mic or speaker makes it the active one automatically — no trip to the
+Calibrate page's device table needed. A background watcher
+(`_av_hotplug_watcher`, polling every 3s, independent of the fingerprint
+polling above and of whether anyone has `/dashboard` open) does this:
+
+- A newly-seen device must still be present on the **next** poll (~6s
+  total) before it's switched to, so a single flaky enumeration blip can't
+  trigger a daemon restart.
+- If more than one new device of the same kind (two mics, or two speakers)
+  shows up in the same ~3s tick, it's ambiguous and left for a manual pick
+  instead of guessing which one you meant.
+- If the device currently in use disconnects, the watcher falls back
+  automatically to another connected device rather than going silently
+  dead.
+- HDMI audio is eligible here too — unlike the "silently ignored" fingerprint
+  announcement above, the newest-device switch doesn't special-case it out.
+- The radio interface (AIOC/Digirig) is excluded — `_radio_hotplug_watcher`
+  already owns switching for it exclusively, with its own PTT/sink handling.
+- A mic switch still restarts the daemon (same as a manual `/device-set`
+  call — the mic capture pipeline has to reopen against the new source); a
+  speaker switch doesn't.
+
 ### Language filter
 
 By default only **English and Chinese** are shown and routed to the AI Agent. Other languages (Japanese, Korean, Cyrillic, Arabic, etc. that the transcription engine hallucinates from noise) are silently dropped.
