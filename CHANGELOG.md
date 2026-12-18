@@ -1,3 +1,36 @@
+## v3.33.6 — 2026-12-17
+
+Ported from the Mac fork's v3.8.0 (2026-07-29) — generalizes this fork's own
+`radio: bool` mic/radio split, adapted to Pi idioms rather than
+cherry-picked: the per-device key is the physical PipeWire source name
+(`RAW_MIC_SOURCE`, already kept in sync with whichever hardware is live by
+`_apply_agc_profile()`), following this fork's own `_cal_store`
+per-sink-name convention for speaker calibration.
+
+### Added
+
+- **Per-device voice profiles.** Owner-only verification now supports an
+  enrolled profile for an arbitrary number of input devices instead of
+  exactly two (mic, radio) — any USB mic swap gets its own profile, not
+  just the mic/radio split. `_verify_speaker` resolves which profile to
+  score against from whichever input device is currently active,
+  automatically — no manual mode switch needed. Combined store:
+  `rtt_voice_profiles.json`, keyed by PipeWire source name.
+- `/voice-enroll` now always enrolls/tests against the currently active
+  input device (labeled by its friendly name) and lists any other
+  already-enrolled devices with a per-device Clear button, instead of the
+  old fixed two-card Mic/Radio layout — the page already showed only the
+  active card (since v3.17.1), this just generalizes the backend to match.
+- Dashboard fail-open banner, the Calibrate page's Voice ID button, and the
+  radio-active banner's accept-all warning all name the specific device
+  that's missing a profile, rather than a generic or radio-only message.
+- `/status` reports `enrolled_devices: [...]` and `current_device` instead
+  of the old `enrolled`/`enrolled_radio` booleans.
+- One-time migration: the old `rtt_voice_profile.json` (mic) and
+  `rtt_voice_profile_radio.json` (radio) files are adopted into the new
+  per-device store under their resolved hardware source names, then
+  archived as `.migrated` rather than deleted.
+
 ## v3.33.5 — 2026-12-16
 
 Version-locked with the Mac fork (the `/widget` page is shared code; this

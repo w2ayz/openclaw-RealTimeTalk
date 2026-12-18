@@ -30,7 +30,7 @@ Requires:
     MP3 output decoded via mpg123
 """
 
-__version__ = "3.33.5"
+__version__ = "3.33.6"
 
 # Dashboard header logo: voice-bar icon + RealTimeTalk with R/T/T enlarged and
 # the version in small type. Built from __version__ so it never goes stale.
@@ -378,8 +378,9 @@ SPK_MIN_SECS      = 0.8          # segments shorter than this can't be verified 
 SPK_PREROLL_MS    = 500          # matches server VAD prefix_padding_ms so onsets aren't lost
 SPK_MAX_SEGMENT_SECS   = 25      # cap capture buffer growth on runaway VAD segments
 SPK_SEGMENT_STALE_SECS = 60      # drop unmatched segments older than this
-VOICE_PROFILE_FILE       = os.path.expanduser("~/.openclaw/workspace/rtt_voice_profile.json")
-VOICE_PROFILE_RADIO_FILE = os.path.expanduser("~/.openclaw/workspace/rtt_voice_profile_radio.json")
+VOICE_PROFILES_FILE      = os.path.expanduser("~/.openclaw/workspace/rtt_voice_profiles.json")
+_OLD_VOICE_PROFILE_FILE       = os.path.expanduser("~/.openclaw/workspace/rtt_voice_profile.json")
+_OLD_VOICE_PROFILE_RADIO_FILE = os.path.expanduser("~/.openclaw/workspace/rtt_voice_profile_radio.json")
 VOICE_MODE_FILE          = os.path.expanduser("~/.openclaw/workspace/rtt_voice_mode.json")
 CAL_NEW_DEV_PW    = 1      # PipeWire % for unknown device (minimum safe)
 CAL_NEW_DEV_SW    = 0.10   # SW for unknown device (10% — clearly audible but not loud)
@@ -730,11 +731,9 @@ _tx_display_until:    list = [0.0]   # epoch until which Manual Adjustment shows
 _owner_only:          list = [False]  # owner-only mode: gate all voice on the enrolled profile
 _spk_threshold:       list = [SPK_THRESHOLD_DEFAULT]  # cosine pass mark
 _spk_extractor:       list = [None]   # lazy sherpa_onnx.SpeakerEmbeddingExtractor singleton
-_owner_profile:       list = [None]   # mic profile: {"mean": ndarray, "samples": [ndarray,...]} or None
-_owner_profile_radio: list = [None]   # radio-mode profile, same shape — used when radio is active
+_owner_profiles:      dict = {}       # {device_key: {"mean": ndarray, "samples": [ndarray,...], "created": float}}
 _enroll_active:       list = [False]  # True while enrollment records; _mic_cb discards audio
-_enroll_staging:      dict = {}       # slot -> {"embedding": list, "secs": float, "lang": str}
-_enroll_staging_radio: dict = {}      # same, staged for the radio-mode profile
+_enroll_staging:      dict = {}       # slot -> {"embedding": list, "secs": float, "lang": str} — staged for whatever device is currently active
 _spk_threshold_cli:   list = [None]   # --spk-threshold override; wins over the mode file
 
 
@@ -1057,6 +1056,8 @@ def _apply_agc_profile(radio: bool) -> None:
                 subprocess.run(["pactl", "set-default-sink", usb_spk], capture_output=True)
                 _apply_device_cal(usb_spk)
         globals()['RAW_MIC_SOURCE'] = radio_src if radio else mic_src
+        if radio:
+            _resolve_radio_placeholder_profile(radio_src)
         globals()['MIC_GAIN'] = AGC_MIC_GAIN_RADIO if radio else AGC_MIC_GAIN
         _radio_profile_active[0] = radio
         log.info("AGC profile → %s (gain_control=%s, MIC_GAIN=%.0fx)",
@@ -3398,41 +3399,117 @@ def _compute_embedding(pcm_int16: np.ndarray, rate: int) -> np.ndarray | None:
 def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b))   # inputs are L2-normalized
 
-def _owner_score(emb: np.ndarray, radio: bool = False) -> float:
-    """Max cosine over the profile mean + per-sample embeddings — max keeps
-    cross-language scoring robust since enrollment mixes EN and ZH samples.
-    radio=True scores against the separate radio-mode profile."""
-    prof = _owner_profile_radio[0] if radio else _owner_profile[0]
+def _current_voice_device_key() -> str:
+    """Stable per-device key for voice profiles/enrollment: the physical
+    PipeWire source actually capturing audio right now. RAW_MIC_SOURCE is
+    kept in sync with whichever hardware is live — mic or radio — by
+    _apply_agc_profile()/_update_agc_capture_source(), so this generalizes
+    the old radio: bool split (mic vs. AIOC) to any hardware source,
+    matching _cal_store's per-sink-name convention for inputs."""
+    return RAW_MIC_SOURCE
+
+def _owner_score(emb: np.ndarray, device_key: str) -> float:
+    """Max cosine over the profile mean + per-sample embeddings for the
+    given device — max keeps cross-language scoring robust since
+    enrollment mixes EN and ZH samples."""
+    prof = _owner_profiles[device_key]
     refs = [prof["mean"]] + prof["samples"]
     return max(_cosine(emb, r) for r in refs)
 
-def _load_voice_profile(radio: bool = False) -> bool:
-    path   = VOICE_PROFILE_RADIO_FILE if radio else VOICE_PROFILE_FILE
-    target = _owner_profile_radio if radio else _owner_profile
+def _read_voice_profiles_raw() -> dict:
+    """Read the on-disk multi-device store as-is (full per-sample metadata:
+    lang/prompt/secs/embedding — richer than the in-memory scoring shape)."""
     try:
-        with open(path) as f:
-            data = json.load(f)
-        samples = [np.asarray(s["embedding"], dtype=np.float32) for s in data["samples"]]
-        target[0] = {"mean": np.asarray(data["mean"], dtype=np.float32),
-                     "samples": samples, "created": data.get("created", 0)}
-        log.info("Loaded %s voice profile: %d sample(s)", "radio" if radio else "mic", len(samples))
-        return True
-    except (FileNotFoundError, json.JSONDecodeError, KeyError):
-        target[0] = None
-        return False
+        with open(VOICE_PROFILES_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
 
-def _save_voice_profile(samples: list[dict], radio: bool = False) -> None:
-    """samples: [{"lang","prompt","secs","embedding":[...]}]. Computes the mean."""
+_RADIO_PLACEHOLDER_KEY = "radio (AIOC)"  # used only when the AIOC isn't connected
+                                          # to learn its real source name from —
+                                          # see _resolve_radio_placeholder_profile()
+
+def _load_voice_profiles() -> None:
+    """Load all per-device voice profiles from disk into _owner_profiles.
+
+    One-time migration: the old separate mic/radio files, if present and
+    the combined store isn't, are adopted under their resolved hardware
+    source names (RAW_MIC_SOURCE for the mic file; find_radio_source() for
+    the radio file, falling back to _RADIO_PLACEHOLDER_KEY if the AIOC isn't
+    currently plugged in — see _resolve_radio_placeholder_profile() for how
+    that gets fixed up later) and archived as .migrated rather than deleted.
+    """
+    global _owner_profiles
+    _owner_profiles = {}
+    raw = _read_voice_profiles_raw()
+    if not raw:
+        _old_mic_key = (RAW_MIC_SOURCE if not _radio_profile_active[0]
+                         else (_find_always_on_mic_source() or "mic"))
+        _old_radio_key = (find_radio_source()
+                           or (RAW_MIC_SOURCE if _radio_profile_active[0] else None)
+                           or _RADIO_PLACEHOLDER_KEY)
+        migrated = {}
+        for old_path, device_key in ((_OLD_VOICE_PROFILE_FILE, _old_mic_key),
+                                      (_OLD_VOICE_PROFILE_RADIO_FILE, _old_radio_key)):
+            try:
+                with open(old_path) as f:
+                    migrated[device_key] = json.load(f)
+                os.rename(old_path, old_path + ".migrated")
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+        if migrated:
+            raw = migrated
+            os.makedirs(os.path.dirname(VOICE_PROFILES_FILE), exist_ok=True)
+            with open(VOICE_PROFILES_FILE, "w") as f:
+                json.dump(raw, f)
+            log.info("Migrated mic/radio voice profile(s) -> combined per-device store: %s",
+                      ", ".join(migrated))
+    for device_name, data in raw.items():
+        try:
+            samples = [np.asarray(s["embedding"], dtype=np.float32) for s in data["samples"]]
+            _owner_profiles[device_name] = {
+                "mean": np.asarray(data["mean"], dtype=np.float32),
+                "samples": samples, "created": data.get("created", 0),
+            }
+        except (KeyError, ValueError):
+            log.warning("Skipping malformed voice profile for %r", device_name)
+    log.info("Loaded voice profiles for %d device(s): %s",
+             len(_owner_profiles), ", ".join(_owner_profiles) or "none")
+
+def _resolve_radio_placeholder_profile(radio_src: str) -> None:
+    """Self-healing follow-up to the mic/radio migration in _load_voice_profiles():
+    if that migration ran while the AIOC was unplugged, its radio profile had no
+    real PipeWire source name to key off and was filed under the literal
+    placeholder _RADIO_PLACEHOLDER_KEY. Call this once the AIOC's real source
+    name is actually known (from _apply_agc_profile(radio=True)) to adopt that
+    data under the real key, so the migrated profile isn't orphaned once the
+    radio shows up. No-op once the real key already has its own profile."""
+    if not radio_src or radio_src in _owner_profiles:
+        return
+    raw = _read_voice_profiles_raw()
+    if _RADIO_PLACEHOLDER_KEY not in raw:
+        return
+    raw[radio_src] = raw.pop(_RADIO_PLACEHOLDER_KEY)
+    os.makedirs(os.path.dirname(VOICE_PROFILES_FILE), exist_ok=True)
+    with open(VOICE_PROFILES_FILE, "w") as f:
+        json.dump(raw, f)
+    _load_voice_profiles()
+    log.info("Resolved placeholder radio voice profile -> %r", radio_src)
+
+def _save_voice_profile(samples: list[dict], device_key: str) -> None:
+    """samples: [{"lang","prompt","secs","embedding":[...]}]. Computes the
+    mean, read-modify-writes the combined per-device store (preserving
+    other devices' entries), then reloads _owner_profiles from disk."""
     embs = np.stack([np.asarray(s["embedding"], dtype=np.float32) for s in samples])
     mean = embs.mean(axis=0)
     mean = mean / np.linalg.norm(mean)
-    data = {"version": 1, "model": "campplus_zh_en_advanced", "dim": int(embs.shape[1]),
-            "created": time.time(), "samples": samples, "mean": mean.tolist()}
-    path = VOICE_PROFILE_RADIO_FILE if radio else VOICE_PROFILE_FILE
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as f:
-        json.dump(data, f)
-    _load_voice_profile(radio)
+    raw = _read_voice_profiles_raw()
+    raw[device_key] = {"version": 1, "model": "campplus_zh_en_advanced", "dim": int(embs.shape[1]),
+                        "created": time.time(), "samples": samples, "mean": mean.tolist()}
+    os.makedirs(os.path.dirname(VOICE_PROFILES_FILE), exist_ok=True)
+    with open(VOICE_PROFILES_FILE, "w") as f:
+        json.dump(raw, f)
+    _load_voice_profiles()
 
 def _save_voice_mode() -> None:
     try:
@@ -3452,9 +3529,8 @@ def _load_voice_mode() -> None:
     except (FileNotFoundError, json.JSONDecodeError, ValueError):
         pass
 
-def _verification_available(radio: bool = False) -> bool:
-    prof = _owner_profile_radio[0] if radio else _owner_profile[0]
-    return prof is not None and _get_spk_extractor() is not None
+def _verification_available(device_key: str) -> bool:
+    return device_key in _owner_profiles and _get_spk_extractor() is not None
 
 def _record_pcm_blocking(secs: float) -> np.ndarray:
     """Record from the default mic for enrollment/testing. Sets _enroll_active
@@ -5708,8 +5784,8 @@ class BaseVoiceSession:
             # Monitoring is a meeting note-taker: it records everyone, so no
             # voice check runs (and no "rejected non-owner" entries).
             return True
-        radio = _radio_profile_active[0]
-        if not _verification_available(radio):
+        device_key = _current_voice_device_key()
+        if not _verification_available(device_key):
             return True   # not enrolled for this audio path / model missing — dashboard banner covers this
         if segment is None:
             _log_entry("system", f"Voice check: no audio segment — ignored ({transcript[:40]!r})")
@@ -5723,7 +5799,7 @@ class BaseVoiceSession:
         if emb is None:
             log.warning("Voice check: embedding failed — accepting (fail-open)")
             return True
-        score = _owner_score(emb, radio)
+        score = _owner_score(emb, device_key)
         if score >= _spk_threshold[0]:
             log.info("Voice check PASS %.3f (%.1fs): %r", score, secs, transcript[:60])
             return True
@@ -5999,7 +6075,7 @@ class BaseVoiceSession:
 
         # Owner-only mode toggles — already owner-gated by _verify_speaker above
         if _matches_phrase_exact(normalized, OWNER_ONLY_ON_PHRASES):
-            if not _verification_available():
+            if not _owner_profiles:
                 await asyncio.get_running_loop().run_in_executor(
                     None, speak,
                     "No voice profile enrolled yet. Use the web portal to enroll first.",
@@ -6013,13 +6089,15 @@ class BaseVoiceSession:
                 await asyncio.get_running_loop().run_in_executor(
                     None, speak, "Owner only mode on. I'll only listen to you.",
                     self.alsa_output)
-                if _radio_profile_active[0] and _owner_profile_radio[0] is None:
-                    _log_entry("system", "Note: no radio voice profile enrolled — "
-                                          "accepting all speakers over radio until you add one.")
+                current_device = _current_voice_device_key()
+                if current_device not in _owner_profiles:
+                    _friendly = _friendly_pw_name("source", current_device)
+                    _log_entry("system", f"Note: no voice profile enrolled for {_friendly!r} — "
+                                          "accepting all speakers on it until you add one.")
                     await asyncio.get_running_loop().run_in_executor(
                         None, speak,
-                        "Note: you haven't enrolled a radio voice profile, so I'll accept "
-                        "anyone over radio until you add one.",
+                        "Note: this input doesn't have a voice profile yet, so I'll accept "
+                        "anyone on it until you add one.",
                         self.alsa_output)
             return
         if _matches_phrase_exact(normalized, OWNER_ONLY_OFF_PHRASES):
@@ -6515,8 +6593,8 @@ def _dashboard_dynamic(sess) -> dict:
         _banner_iface = (detect_hw_variant(_active_radio_iface[0])
                           if _active_radio_iface[0] else "RADIO")
         _radio_owner_warn = (
-            ' &mdash; no radio voice profile enrolled, accepting ALL speakers'
-            if _owner_only[0] and _owner_profile_radio[0] is None else '')
+            ' &mdash; no voice profile enrolled for this radio, accepting ALL speakers'
+            if _owner_only[0] and not _verification_available(_current_voice_device_key()) else '')
         device_banner = (
             '<div id="dbanner" style="background:#3b0000;border:1px solid #dc2626;'
             'color:#fca5a5;padding:4px 10px;font-weight:bold;letter-spacing:.03em;">'
@@ -6524,13 +6602,15 @@ def _dashboard_dynamic(sess) -> dict:
             f'{_radio_owner_warn}'
             '</div>'
         )
-    elif _owner_only[0] and not _verification_available() and not (sess and sess._monitoring):
+    elif (_owner_only[0] and not _verification_available(_current_voice_device_key())
+          and not (sess and sess._monitoring)):
         # Owner-only is a Wake-mode gate; Monitoring records everyone (no voice check).
         device_banner = (
             '<div id="dbanner" style="background:#3a1500;border:1px solid #7a3000;'
             'color:#f59e0b;padding:3px 8px;">'
-            '&#9888; Owner-only requested but no voice profile/model &mdash; '
-            'accepting ALL speakers. <a href="/voice-enroll" style="color:#f59e0b">Enroll</a></div>'
+            f'&#9888; Owner-only requested but no voice profile for '
+            f'{_friendly_pw_name("source", _current_voice_device_key())!r} &mdash; accepting ALL speakers. '
+            '<a href="/voice-enroll" style="color:#f59e0b">Enroll</a></div>'
         )
     elif _idle_disconnected[0]:
         device_banner = (
@@ -6544,7 +6624,7 @@ def _dashboard_dynamic(sess) -> dict:
     monitoring = sess._monitoring if sess else False
     multilang  = sess._multilang if sess else "off"
     owner_only = _owner_only[0]
-    enrolled   = _owner_profile[0] is not None
+    enrolled   = bool(_owner_profiles)
     paused     = _paused_speech[0] is not None
     speaking   = _is_speaking[0]
     thinking   = _current_think_task[0] is not None
@@ -6656,7 +6736,7 @@ def _dashboard_dynamic(sess) -> dict:
         f'<a href="/sleep" class="btn" data-hint="Silence voice and stop monitoring. Say Hey Jarvis or press Wake to resume">&#9790; Sleep</a>'
         f'<a href="/monitor/{"stop" if monitoring else "start"}" class="btn {"on" if monitoring else ""}" data-hint="{"Now: Monitoring ON. Click → stop monitoring" if monitoring else "Now: OFF. Click → start passive monitoring (transcribes without routing to agent)"}">&#9678; {"Monitor On" if monitoring else "Monitor"}</a>'
         f'<a href="/multilang" class="btn {"on" if multilang != "off" else ""}" data-hint="{"Now: OFF — EN/ZH only, auto-sleep on. Click → EN/ZH mode (auto-sleep off)" if multilang == "off" else "Now: EN/ZH — auto-sleep off. Click → Whitelist (EN/ZH/KO/JA/ES/MS)" if multilang == "en-zh" else "Now: Whitelist — EN/ZH/KO/JA/ES/MS, auto-sleep off. Click → Any language" if multilang == "whitelist" else "Now: Any language — auto-sleep off. Click → OFF"}">&#8853; {"Multi-lang" if multilang == "off" else "Lang: EN/ZH" if multilang == "en-zh" else "Lang: List" if multilang == "whitelist" else "Lang: Any"}</a>'
-        f'<a href="/ownermode" class="btn {"on" if owner_only else ""}" data-hint="{"Now: Owner-only — only the enrolled voice is obeyed. Click → listen to everyone" if owner_only else (("Now: Everyone. Click → owner-only (verifies against your radio voice profile while Radio mode is on" + ("" if _owner_profile_radio[0] is not None else ", though no radio profile is enrolled yet — accepts all speakers over radio until you add one") + ")") if enrolled else "Enroll a voice profile first (Calibrate → Voice ID)")}">&#128100; {"Owner Only" if owner_only else "Everyone"}</a>'
+        f'<a href="/ownermode" class="btn {"on" if owner_only else ""}" data-hint="{"Now: Owner-only — only the enrolled voice is obeyed. Click → listen to everyone" if owner_only else ("Now: Everyone. Click → owner-only (verifies against whichever device&apos;s profile is active" + ("" if _current_voice_device_key() in _owner_profiles else ", though the current device has no profile yet — accepts all speakers on it until you add one") + ")" if enrolled else "Enroll a voice profile first (Calibrate → Voice ID)")}">&#128100; {"Owner Only" if owner_only else "Everyone"}</a>'
         f'<a href="/reset" class="btn danger" data-hint="Clear the conversation log (does not affect the agent&apos;s memory)">&#10006; Clear Log</a>'
         f'<a href="/restart" class="btn" data-hint="Restart the RealTimeTalk daemon (reconnects OpenAI and gateway)">&#8635; Restart</a>'
         f'<a href="/gateway-reset" class="btn danger" data-hint="Drop and reconnect the OpenClaw gateway WebSocket without restarting">&#9888; Gateway Reset</a>'
@@ -7679,7 +7759,7 @@ def start_http_server(port: int, on_stop, session_ref: list):
             elif self.path in ("/ownermode", "/ownermode/on", "/ownermode/off"):
                 want = (not _owner_only[0]) if self.path == "/ownermode" \
                        else self.path.endswith("/on")
-                if want and not _verification_available():
+                if want and not _owner_profiles:
                     _log_entry("system", "Cannot enable owner-only mode — no voice profile enrolled.")
                     log.info("HTTP ownermode: refused — not enrolled")
                 elif want != _owner_only[0]:
@@ -7688,9 +7768,11 @@ def start_http_server(port: int, on_stop, session_ref: list):
                     label = "Owner-only mode on." if want else "Everyone mode — listening to all voices."
                     log.info("HTTP ownermode: %s", "ON" if want else "OFF")
                     _log_entry("system", label)
-                    if want and _radio_profile_active[0] and _owner_profile_radio[0] is None:
-                        _log_entry("system", "Note: no radio voice profile enrolled — "
-                                              "accepting all speakers over radio until you add one.")
+                    _current_dev = _current_voice_device_key()
+                    if want and _current_dev not in _owner_profiles:
+                        _friendly = _friendly_pw_name("source", _current_dev)
+                        _log_entry("system", f"Note: no voice profile enrolled for {_friendly!r} — "
+                                              "accepting all speakers on it until you add one.")
                 self.send_response(302)
                 self.send_header("Location", "/dashboard")
                 self.end_headers()
@@ -7715,16 +7797,11 @@ def start_http_server(port: int, on_stop, session_ref: list):
 
             elif self.path.startswith("/voice-enroll/record"):
                 import json as _json, urllib.parse as _up
-                qs     = _up.parse_qs(_up.urlparse(self.path).query)
-                slot   = qs.get("slot", ["0"])[0]
-                secs   = max(2.0, min(10.0, float(qs.get("secs", ["5"])[0])))
-                lang   = qs.get("lang", ["en"])[0]
-                radio  = qs.get("target", ["mic"])[0] == "radio"
-                staging = _enroll_staging_radio if radio else _enroll_staging
-                if radio and not _radio_profile_active[0]:
-                    out = {"ok": False, "error": "Radio mode is off — turn it on (with a live "
-                                                  "signal coming in) before recording radio samples"}
-                elif _get_spk_extractor() is None:
+                qs   = _up.parse_qs(_up.urlparse(self.path).query)
+                slot = qs.get("slot", ["0"])[0]
+                secs = max(2.0, min(10.0, float(qs.get("secs", ["5"])[0])))
+                lang = qs.get("lang", ["en"])[0]
+                if _get_spk_extractor() is None:
                     out = {"ok": False, "error": "sherpa-onnx or model unavailable"}
                 elif _is_speaking[0]:
                     out = {"ok": False, "error": f"{AGENT_NAME} is speaking — try again"}
@@ -7737,9 +7814,9 @@ def start_http_server(port: int, on_stop, session_ref: list):
                     elif peak < 500:
                         out = {"ok": False, "error": f"too quiet (peak {peak}) — speak closer to the mic"}
                     else:
-                        staging[slot] = {"embedding": emb.tolist(), "secs": secs, "lang": lang}
+                        _enroll_staging[slot] = {"embedding": emb.tolist(), "secs": secs, "lang": lang}
                         out = {"ok": True, "slot": slot, "secs": secs, "peak": peak,
-                               "staged": len(staging)}
+                               "staged": len(_enroll_staging)}
                 resp = _json.dumps(out).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -7747,23 +7824,21 @@ def start_http_server(port: int, on_stop, session_ref: list):
                 self.end_headers()
                 self.wfile.write(resp)
 
-            elif self.path.startswith("/voice-enroll/save"):
-                import json as _json, urllib.parse as _up
-                qs      = _up.parse_qs(_up.urlparse(self.path).query)
-                radio   = qs.get("target", ["mic"])[0] == "radio"
-                staging = _enroll_staging_radio if radio else _enroll_staging
-                if len(staging) < 3:
-                    out = {"ok": False, "error": f"need 3 samples, have {len(staging)}"}
+            elif self.path == "/voice-enroll/save":
+                import json as _json
+                if len(_enroll_staging) < 3:
+                    out = {"ok": False, "error": f"need 3 samples, have {len(_enroll_staging)}"}
                 else:
+                    device_key = _current_voice_device_key()
                     samples = [{"lang": v["lang"], "prompt": k, "secs": v["secs"],
                                 "embedding": v["embedding"]}
-                               for k, v in sorted(staging.items())]
-                    _save_voice_profile(samples, radio)
-                    staging.clear()
-                    label = "Radio" if radio else "Mic"
-                    _log_entry("system", f"{label} voice profile enrolled (3 samples).")
-                    log.info("%s voice profile saved: %d samples", label, len(samples))
-                    out = {"ok": True, "samples": len(samples)}
+                               for k, v in sorted(_enroll_staging.items())]
+                    _save_voice_profile(samples, device_key)
+                    _enroll_staging.clear()
+                    _friendly = _friendly_pw_name("source", device_key)
+                    _log_entry("system", f"Voice profile enrolled for {_friendly} (3 samples).")
+                    log.info("Voice profile saved for %r: %d samples", device_key, len(samples))
+                    out = {"ok": True, "samples": len(samples), "device": _friendly}
                 resp = _json.dumps(out).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -7773,10 +7848,10 @@ def start_http_server(port: int, on_stop, session_ref: list):
 
             elif self.path == "/voice-enroll/test":
                 import json as _json
-                radio = _radio_profile_active[0]
-                if not _verification_available(radio):
-                    out = {"ok": False, "error": f"no {'radio' if radio else 'mic'} profile "
-                                                  f"enrolled or model unavailable"}
+                device_key = _current_voice_device_key()
+                _friendly = _friendly_pw_name("source", device_key)
+                if not _verification_available(device_key):
+                    out = {"ok": False, "error": f"no profile enrolled for {_friendly} or model unavailable"}
                 elif _is_speaking[0]:
                     out = {"ok": False, "error": f"{AGENT_NAME} is speaking — try again"}
                 else:
@@ -7785,11 +7860,11 @@ def start_http_server(port: int, on_stop, session_ref: list):
                     if emb is None:
                         out = {"ok": False, "error": "embedding failed"}
                     else:
-                        score = _owner_score(emb, radio)
+                        score = _owner_score(emb, device_key)
                         out = {"ok": True, "score": round(score, 3),
                                "threshold": _spk_threshold[0],
                                "pass": score >= _spk_threshold[0],
-                               "profile": "radio" if radio else "mic"}
+                               "device": _friendly}
                 resp = _json.dumps(out).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -7799,26 +7874,22 @@ def start_http_server(port: int, on_stop, session_ref: list):
 
             elif self.path.startswith("/voice-enroll/clear"):
                 import json as _json, urllib.parse as _up
-                qs    = _up.parse_qs(_up.urlparse(self.path).query)
-                radio = qs.get("target", ["mic"])[0] == "radio"
-                try:
-                    os.remove(VOICE_PROFILE_RADIO_FILE if radio else VOICE_PROFILE_FILE)
-                except FileNotFoundError:
-                    pass
-                if radio:
-                    _owner_profile_radio[0] = None
-                    _enroll_staging_radio.clear()
-                    _log_entry("system", "Radio voice profile cleared.")
-                    log.info("Radio voice profile cleared")
-                else:
-                    _owner_profile[0] = None
-                    _enroll_staging.clear()
-                    if _owner_only[0]:
-                        _owner_only[0] = False
-                        _save_voice_mode()
-                    _log_entry("system", "Mic voice profile cleared — everyone mode.")
-                    log.info("Mic voice profile cleared")
-                resp = _json.dumps({"ok": True}).encode()
+                qs = _up.parse_qs(_up.urlparse(self.path).query)
+                device_key = qs.get("device", [None])[0] or _current_voice_device_key()
+                raw = _read_voice_profiles_raw()
+                raw.pop(device_key, None)
+                os.makedirs(os.path.dirname(VOICE_PROFILES_FILE), exist_ok=True)
+                with open(VOICE_PROFILES_FILE, "w") as f:
+                    json.dump(raw, f)
+                _load_voice_profiles()
+                _enroll_staging.clear()
+                if _owner_only[0] and not _owner_profiles:
+                    _owner_only[0] = False
+                    _save_voice_mode()
+                _friendly = _friendly_pw_name("source", device_key)
+                _log_entry("system", f"Voice profile cleared for {_friendly}.")
+                log.info("Voice profile cleared for %r", device_key)
+                resp = _json.dumps({"ok": True, "device": _friendly}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp)))
@@ -7826,11 +7897,8 @@ def start_http_server(port: int, on_stop, session_ref: list):
                 self.wfile.write(resp)
 
             elif self.path == "/voice-enroll":
-                radio_on       = _radio_profile_active[0]
-                active_target  = "radio" if radio_on else "mic"
-                active_profile = _owner_profile_radio[0] if radio_on else _owner_profile[0]
-                other_target   = "mic" if radio_on else "radio"
-                other_profile  = _owner_profile[0] if radio_on else _owner_profile_radio[0]
+                active_key     = _current_voice_device_key()
+                active_profile = _owner_profiles.get(active_key)
                 model_ok = _get_spk_extractor() is not None
                 active_enrolled = active_profile is not None
                 enrolled_since = ""
@@ -7839,20 +7907,22 @@ def start_http_server(port: int, on_stop, session_ref: list):
                         active_profile["created"]).strftime("%Y-%m-%d %H:%M")
                 status_line = (
                     f"Profile enrolled {enrolled_since}" if active_enrolled
-                    else "No profile enrolled" if model_ok
+                    else "No profile enrolled for this device" if model_ok
                     else "Speaker model unavailable — install sherpa-onnx + model first")
-                active_label  = "Radio Voice Profile" if radio_on else "Mic Voice Profile"
-                active_src    = _get_default_source()
-                active_device = (_friendly_pw_name("source", active_src) if active_src
-                                  else ("Radio input" if radio_on else "Mic input"))
-                other_label   = "Radio Voice Profile" if other_target == "radio" else "Mic Voice Profile"
-                other_enrolled = other_profile is not None
-                other_section = "" if not other_enrolled else f"""
-<h3 style="color:#94a3b8;font-size:14px;margin:18px 0 6px;">Other enrolled devices</h3>
-<div class="card" style="display:flex;align-items:center;justify-content:space-between;">
-<span>{other_label}</span>
-<span class="clearwrap"><button onclick="confirmClear(this,'{other_target}')" style="border-color:var(--rd)">&#10006; Clear</button></span>
-</div>"""
+                active_label  = "Radio Voice Profile" if _radio_profile_active[0] else "Mic Voice Profile"
+                active_device = _friendly_pw_name("source", active_key)
+                other_devices = sorted(d for d in _owner_profiles if d != active_key)
+                other_rows = "".join(
+                    f'<div class="card" style="display:flex;align-items:center;justify-content:space-between;">'
+                    f'<span>{_friendly_pw_name("source", d)}</span>'
+                    f'<span class="clearwrap"><button onclick="confirmClear(this,\'{d}\')" '
+                    f'style="border-color:var(--rd)">&#10006; Clear</button></span></div>'
+                    for d in other_devices
+                )
+                other_section = (
+                    f'<h3 style="color:#94a3b8;font-size:14px;margin:18px 0 6px;">Other enrolled devices</h3>{other_rows}'
+                    if other_devices else ""
+                )
                 body = f"""<!DOCTYPE html><html><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Voice ID — RealTimeTalk</title>
@@ -7879,41 +7949,41 @@ a{{color:var(--you)}} .meter{{height:8px;background:#121925;border-radius:4px;ov
 (Calibrate page) before recording to enroll a different one.</p>
 <div class="card"><b>Sample 1 — English</b>
 <p class="info">Read aloud: &ldquo;Hey Jarvis, {AGENT_NAME} wake up. Please check my calendar and read me the news for today.&rdquo;</p>
-<button onclick="rec(this,'1','en','{active_target}')">&#9210; Record 5s</button> <span id="active-s1"></span></div>
+<button onclick="rec(this,'1','en')">&#9210; Record 5s</button> <span id="active-s1"></span></div>
 <div class="card"><b>Sample 2 — Chinese</b>
 <p class="info">Read aloud: &ldquo;{AGENT_NAME} 醒来。今天天气怎么样？请帮我看一下我的日程安排。&rdquo;</p>
-<button onclick="rec(this,'2','zh','{active_target}')">&#9210; Record 5s</button> <span id="active-s2"></span></div>
+<button onclick="rec(this,'2','zh')">&#9210; Record 5s</button> <span id="active-s2"></span></div>
 <div class="card"><b>Sample 3 — free speech</b>
 <p class="info">Speak naturally for 5 seconds — mix English and Chinese if you like.</p>
-<button onclick="rec(this,'3','mixed','{active_target}')">&#9210; Record 5s</button> <span id="active-s3"></span></div>
+<button onclick="rec(this,'3','mixed')">&#9210; Record 5s</button> <span id="active-s3"></span></div>
 <div class="card">
-<button onclick="save('{active_target}')">&#128190; Save profile for {active_device}</button>
+<button onclick="save()">&#128190; Save profile for {active_device}</button>
 <button onclick="test(this)">&#127897; Test my voice</button>
 <div id="active-result" class="info"></div></div>
 <div class="card danger">
 <b class="bad">&#9888; Danger zone</b>
 <p class="info">Deletes the saved {active_label} for {active_device}. You&rsquo;ll have to re-record all three samples to enroll it again.</p>
-<span class="clearwrap"><button onclick="confirmClear(this,'{active_target}')" style="border-color:var(--rd)">&#10006; Clear this device&rsquo;s profile</button></span></div>
+<span class="clearwrap"><button onclick="confirmClear(this,'{active_key}')" style="border-color:var(--rd)">&#10006; Clear this device&rsquo;s profile</button></span></div>
 {other_section}
 <script>
 const es = new EventSource('/levels');
 es.onmessage = e => {{ const p = parseInt(e.data.split(',')[0]);
   document.getElementById('meter').style.width = Math.min(100, p/150) + '%'; }};
-async function rec(btn, slot, lang, target) {{
+async function rec(btn, slot, lang) {{
   btn.disabled = true; const lbl = document.getElementById('active-s'+slot);
   let n = 5; lbl.textContent = 'Recording… speak now';
   const timer = setInterval(()=>{{ n--; if(n>0) lbl.textContent = 'Recording… '+n; }}, 1000);
   try {{
-    const r = await fetch(`/voice-enroll/record?slot=${{slot}}&secs=5&lang=${{lang}}&target=${{target}}`);
+    const r = await fetch(`/voice-enroll/record?slot=${{slot}}&secs=5&lang=${{lang}}`);
     const j = await r.json();
     lbl.innerHTML = j.ok ? `<span class="ok">&#10004; captured (peak ${{j.peak}})</span>`
                          : `<span class="bad">&#10006; ${{j.error}}</span>`;
   }} finally {{ clearInterval(timer); btn.disabled = false; }}
 }}
-async function save(target) {{
-  const r = await fetch(`/voice-enroll/save?target=${{target}}`); const j = await r.json();
+async function save() {{
+  const r = await fetch('/voice-enroll/save'); const j = await r.json();
   document.getElementById('active-result').innerHTML = j.ok
-    ? '<span class="ok">Profile saved. You can enable Owner Only on the dashboard.</span>'
+    ? `<span class="ok">Profile saved for ${{j.device}}. You can enable Owner Only on the dashboard.</span>`
     : `<span class="bad">${{j.error}}</span>`;
 }}
 async function test(btn) {{
@@ -7922,20 +7992,20 @@ async function test(btn) {{
   try {{
     const r = await fetch('/voice-enroll/test'); const j = await r.json();
     document.getElementById('active-result').innerHTML = j.ok
-      ? `[${{j.profile}}] Similarity <b class="${{j.pass?'ok':'bad'}}">${{j.score}}</b> vs threshold ${{j.threshold}} — ${{j.pass?'PASS':'FAIL'}}`
+      ? `[${{j.device}}] Similarity <b class="${{j.pass?'ok':'bad'}}">${{j.score}}</b> vs threshold ${{j.threshold}} — ${{j.pass?'PASS':'FAIL'}}`
       : `<span class="bad">${{j.error}}</span>`;
   }} finally {{ btn.disabled = false; }}
 }}
-function confirmClear(btn, target) {{
+function confirmClear(btn, device) {{
   const wrap = btn.closest('.clearwrap');
   const restore = wrap.innerHTML;
-  wrap.innerHTML = `<span class="confirmtxt">Delete the enrolled ${{target}} voice profile? This can&rsquo;t be undone.</span>`
+  wrap.innerHTML = `<span class="confirmtxt">Delete the enrolled voice profile for &ldquo;${{device}}&rdquo;? This can&rsquo;t be undone.</span>`
     + `<button class="doclear" style="border-color:var(--rd)">&#10006; Yes, clear</button>`
     + `<button class="cancelclear">Cancel</button>`;
   wrap.querySelector('.cancelclear').onclick = () => {{ wrap.innerHTML = restore; }};
   wrap.querySelector('.doclear').onclick = async (e) => {{
     e.target.disabled = true;
-    await fetch(`/voice-enroll/clear?target=${{target}}`);
+    await fetch(`/voice-enroll/clear?device=${{encodeURIComponent(device)}}`);
     location.reload();
   }};
 }}
@@ -8177,7 +8247,8 @@ Restart daemon after training to reload profiles.</p>
                     + '&#9654; EchoTest' + ('&nbsp;&#10003;' if _playback_active[0] else '')
                     + '</button>'
                 ) if _radio_profile_active[0] else ""
-                _voice_enrolled = _owner_profile[0] is not None
+                _voice_cur_key  = _current_voice_device_key()
+                _voice_enrolled = _voice_cur_key in _owner_profiles
                 _voice_owner_only = _owner_only[0]
                 _voice_id_btn = (
                     '<a href="/voice-enroll" style="padding:4px 11px;font-size:13px;'
@@ -8193,7 +8264,9 @@ Restart daemon after training to reload profiles.</p>
                        else "#021a0e" if _voice_owner_only
                        else "#051928" if _voice_enrolled
                        else "transparent",
-                    title="Enroll or test the owner voice profile",
+                    title=f"Enroll or test the owner voice profile for "
+                          f"{_friendly_pw_name('source', _voice_cur_key)} "
+                          f"({len(_owner_profiles)} device(s) enrolled total)",
                     chk="&nbsp;&#10003;" if _voice_owner_only else "",
                 )
                 ds = _get_device_status()
@@ -10115,8 +10188,8 @@ setInterval(function(){{
                 active = sess._active if sess else False
                 body = json.dumps({"status": "running", "voice": "active" if active else "silent",
                                    "owner_mode": "owner-only" if _owner_only[0] else "everyone",
-                                   "enrolled": _owner_profile[0] is not None,
-                                   "enrolled_radio": _owner_profile_radio[0] is not None,
+                                   "enrolled_devices": sorted(_owner_profiles),
+                                   "current_device": _current_voice_device_key(),
                                    "spk_threshold": _spk_threshold[0]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type",   "application/json")
@@ -11109,20 +11182,18 @@ async def main(http_port: int, input_device=None, alsa_output: str = ALSA_OUTPUT
     _idle_disconnected[0] = True
     _save_sleep_state(True)
 
-    # Speaker verification: restore mode/threshold and the enrolled profile.
+    # Speaker verification: restore mode/threshold and all per-device profiles.
     _load_voice_mode()
     if _spk_threshold_cli[0] is not None:
         _spk_threshold[0] = _spk_threshold_cli[0]
-    enrolled       = _load_voice_profile()
-    enrolled_radio = _load_voice_profile(radio=True)
+    _load_voice_profiles()
     if not _HAVE_SHERPA or not os.path.exists(SPK_MODEL_PATH):
         log.info("Speaker verification: disabled — %s",
                  "sherpa-onnx not installed" if not _HAVE_SHERPA else "model file missing")
     else:
-        log.info("Speaker verification: %s, %s, radio: %s, threshold %.2f",
+        log.info("Speaker verification: %s, %s, threshold %.2f",
                  "owner-only" if _owner_only[0] else "everyone mode",
-                 f"enrolled {len(_owner_profile[0]['samples'])} sample(s)" if enrolled else "no profile",
-                 f"enrolled {len(_owner_profile_radio[0]['samples'])} sample(s)" if enrolled_radio else "no profile",
+                 f"{len(_owner_profiles)} device(s) enrolled" if _owner_profiles else "no profiles",
                  _spk_threshold[0])
         # Pre-warm the extractor so the first utterance isn't slow.
         _thr.Thread(target=_get_spk_extractor, daemon=True, name="spk-prewarm").start()

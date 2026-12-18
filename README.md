@@ -290,9 +290,11 @@ wget -O ~/.local/share/rtt/speaker/3dspeaker_speech_campplus_sv_zh_en_16k-common
 # (the release tag really is spelled "recongition" upstream)
 ```
 
-### Enrollment
+### Enrollment — per input device
 
-Open `/voice-enroll` and record the three 5-second samples (English, Chinese, free speech) **on the Pi's own mic** — this keeps the audio channel identical to runtime. Save, then use **Test my voice** to check your similarity score (expect ≥ ~0.6 for yourself, ≤ ~0.4 for others). Enable **Owner Only** from the dashboard or by saying "only listen to me".
+Voice profiles are enrolled **per input device**, not just once (v3.33.6+). A profile trained on the USB mic won't reliably match the same voice heard over the AIOC radio path — different frequency response and compression — so `/voice-enroll` always targets whichever input device is currently active, and speaker verification automatically picks the right profile for whatever device is in use at the moment, with no manual mode switch.
+
+Open `/voice-enroll` and record the three 5-second samples (English, Chinese, free speech) on the device you want to enroll — this keeps the audio channel identical to runtime. Save, then use **Test my voice** to check your similarity score (expect ≥ ~0.6 for yourself, ≤ ~0.4 for others). To enroll a second device (e.g. the radio), switch to it on the Calibrate page first, then repeat — the enrollment page lists every other already-enrolled device with a Clear button. Enable **Owner Only** from the dashboard or by saying "only listen to me" — if the device you're currently on has no profile yet, the agent warns you and accepts all speakers on that device until you add one, rather than blocking Owner Only entirely.
 
 ### Voice commands
 
