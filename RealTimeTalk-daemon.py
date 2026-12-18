@@ -30,7 +30,7 @@ Requires:
     MP3 output decoded via mpg123
 """
 
-__version__ = "3.33.7"
+__version__ = "3.33.8"
 
 # Dashboard header logo: voice-bar icon + RealTimeTalk with R/T/T enlarged and
 # the version in small type. Built from __version__ so it never goes stale.
@@ -10379,6 +10379,50 @@ def _auto_switch_speaker(dev_name: str, reason: str) -> None:
     _log_entry("system", f"Speaker auto-switched to {friendly} ({reason}).")
 
 
+# Revert-on-unplug history: (device auto-switched to, device it replaced) per
+# kind. Persisted because a mic switch restarts this whole service. A revert only
+# fires when the device that vanished is the one currently in use, so a manual
+# pick of another device never gets reverted away from.
+_AV_PREV_FILE = os.path.expanduser("~/.config/rtt/av_prev.json")
+
+def _av_prev_load() -> dict:
+    try:
+        with open(_AV_PREV_FILE) as f:
+            d = json.load(f)
+        return {k: [tuple(x) for x in d.get(k, [])][-8:] for k in ("mic", "spk")}
+    except Exception:
+        return {"mic": [], "spk": []}
+
+def _av_prev_record(kind: str, switched_to: str, replaced: str) -> None:
+    if not replaced or replaced == switched_to:
+        return
+    hist = _av_prev_load()
+    hist[kind].append((switched_to, replaced))
+    try:
+        os.makedirs(os.path.dirname(_AV_PREV_FILE), exist_ok=True)
+        with open(_AV_PREV_FILE, "w") as f:
+            json.dump({k: v[-8:] for k, v in hist.items()}, f)
+    except Exception as exc:
+        log.warning("Av-hotplug: could not save revert history: %s", exc)
+
+def _av_revert_target(kind: str, gone_dev: str, present: set):
+    """Device to go back to when the in-use `gone_dev` is unplugged: the one it
+    replaced, or — if that's gone too — the one before it in the chain."""
+    hist = _av_prev_load()[kind]
+    cand = next((p for t, p in reversed(hist) if t == gone_dev), None)
+    seen = set()
+    while cand and cand not in present and cand not in seen:
+        seen.add(cand)
+        cand = next((p for t, p in reversed(hist) if t == cand), None)
+    return cand
+
+def _current_default_sink() -> str:
+    try:
+        return subprocess.run(["pactl", "get-default-sink"],
+                              capture_output=True, text=True, timeout=5).stdout.strip()
+    except Exception:
+        return ""
+
 def _av_hotplug_watcher() -> None:
     """Background thread: auto-switch the active mic/speaker to whichever
     real device most recently appeared (Windows-style "last plugged wins"),
@@ -10398,6 +10442,7 @@ def _av_hotplug_watcher() -> None:
     while True:
         try:
             cur_src, cur_snk = _real_av_candidates()
+            snap_mic, snap_spk = RAW_MIC_SOURCE, _current_default_sink()
             if known_src is None:
                 # First run: adopt the current state as the baseline so
                 # already-connected devices never look "new".
@@ -10414,6 +10459,7 @@ def _av_hotplug_watcher() -> None:
                 if len(new_src) == 1:
                     cand = next(iter(new_src))
                     if pending_src == cand:
+                        _av_prev_record("mic", cand, snap_mic)   # before: the switch restarts the service
                         _auto_switch_mic(cand, "new device detected")
                         pending_src = None
                         known_src = cur_src
@@ -10429,6 +10475,7 @@ def _av_hotplug_watcher() -> None:
                 if len(new_snk) == 1:
                     cand = next(iter(new_snk))
                     if pending_snk == cand:
+                        _av_prev_record("spk", cand, snap_spk)
                         _auto_switch_speaker(cand, "new device detected")
                         pending_snk = None
                         known_snk = cur_snk
@@ -10441,18 +10488,22 @@ def _av_hotplug_watcher() -> None:
                     pending_snk = None
                     known_snk = cur_snk
 
+                if gone_src or gone_snk:
+                    log.info("Av-hotplug: unplugged mic=%s speaker=%s (active mic=%s)",
+                             sorted(gone_src), sorted(gone_snk), snap_mic)
                 if gone_src and RAW_MIC_SOURCE in gone_src and cur_src:
-                    _auto_switch_mic(sorted(cur_src)[0], "active mic disconnected")
+                    _back = _av_revert_target("mic", RAW_MIC_SOURCE, cur_src)
+                    _auto_switch_mic(_back or sorted(cur_src)[0],
+                                     f"{RAW_MIC_SOURCE} unplugged, reverting" if _back
+                                     else "active mic disconnected")
                     known_src = cur_src
                 if gone_snk:
-                    try:
-                        cur_default_sink = subprocess.run(
-                            ["pactl", "get-default-sink"],
-                            capture_output=True, text=True, timeout=5).stdout.strip()
-                    except Exception:
-                        cur_default_sink = ""
+                    cur_default_sink = _current_default_sink()
                     if cur_default_sink in gone_snk and cur_snk:
-                        _auto_switch_speaker(sorted(cur_snk)[0], "active speaker disconnected")
+                        _back = _av_revert_target("spk", cur_default_sink, cur_snk)
+                        _auto_switch_speaker(_back or sorted(cur_snk)[0],
+                                             f"{cur_default_sink} unplugged, reverting" if _back
+                                             else "active speaker disconnected")
                         known_snk = cur_snk
         except Exception as exc:
             log.warning("Av-hotplug watcher error: %s", exc)
